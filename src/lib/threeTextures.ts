@@ -251,3 +251,131 @@ export function buildRealisticRJ45Plug(scale = 1) {
   plug.scale.set(scale, scale, scale);
   return { plug, ledMat };
 }
+
+export function createBrushedMetalTexture(baseHex = '#1a2636') {
+  const { canvas, ctx } = makeCanvas(256, 256);
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y++) {
+    const delta = (Math.random() - 0.5) * 26;
+    ctx.fillStyle = delta > 0 ? `rgba(255,255,255,${(delta / 255).toFixed(3)})` : `rgba(0,0,0,${(-delta / 255).toFixed(3)})`;
+    ctx.fillRect(0, y, 256, 1);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createServerVentTexture() {
+  const { canvas, ctx } = makeCanvas(256, 256);
+  ctx.fillStyle = '#0e1724';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let y = 8; y < 256; y += 16) {
+    const offset = ((y / 16) % 2) * 8;
+    for (let x = 6 + offset; x < 252; x += 16) {
+      ctx.fillStyle = '#03060b';
+      ctx.beginPath();
+      ctx.arc(x, y, 4.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(180,210,240,0.14)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 2);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createBraidedCableTexture(colorA = '#062759', colorB = '#124a9c', repeatX = 18, repeatY = 2) {
+  const { canvas, ctx } = makeCanvas(128, 128);
+  ctx.fillStyle = colorA;
+  ctx.fillRect(0, 0, 128, 128);
+  ctx.strokeStyle = colorB;
+  ctx.lineWidth = 5;
+  for (let i = -128; i < 256; i += 14) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + 128, 128);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(i + 128, 0);
+    ctx.lineTo(i, 128);
+    ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fillRect(0, 26, 128, 8);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Realistic LC Fiber Optic / SFP+ Transceiver Plug pointing along +Z (inserted in -Z)
+ */
+export function buildFiberLcPlug(bootColorHex = 0x1aa8f0, scale = 1) {
+  const lc = new THREE.Group();
+  const housingMat = new THREE.MeshStandardMaterial({ color: 0x162436, roughness: 0.35, metalness: 0.45 });
+  const clipMat = new THREE.MeshStandardMaterial({ color: bootColorHex, roughness: 0.35, metalness: 0.2 });
+  const ferruleMat = new THREE.MeshStandardMaterial({ color: 0xd9e6f2, metalness: 0.8, roughness: 0.2 });
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.09, 0.16), housingMat);
+  body.position.z = 0.04;
+  const latch = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.03, 0.11), clipMat);
+  latch.position.set(0, 0.052, 0.03);
+  const boot = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.045, 0.14, 12), clipMat);
+  boot.rotation.x = Math.PI / 2;
+  boot.position.z = 0.17;
+  const collar = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.075, 0.04), ferruleMat);
+  collar.position.z = -0.04;
+
+  lc.add(body, latch, boot, collar);
+  lc.scale.set(scale, scale, scale);
+  return lc;
+}
+
+export function createStuccoTexture(baseHex = '#dde4ec') {
+  const { canvas, ctx } = makeCanvas(256, 256);
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 4500; i++) {
+    const x = Math.random() * 256;
+    const y = Math.random() * 256;
+    const dark = Math.random() > 0.5;
+    ctx.fillStyle = dark ? 'rgba(30,45,65,0.045)' : 'rgba(255,255,255,0.07)';
+    ctx.fillRect(x, y, 2, 2);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 2);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+export function createGrassTexture() {
+  const { canvas, ctx } = makeCanvas(256, 256);
+  ctx.fillStyle = '#3d6b4c';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 6500; i++) {
+    const x = Math.random() * 256;
+    const y = Math.random() * 256;
+    const shades = ['#2f583d', '#497a58', '#568a64', '#365e44'];
+    ctx.fillStyle = shades[i % shades.length];
+    ctx.fillRect(x, y, 2, 3);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(4, 4);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}

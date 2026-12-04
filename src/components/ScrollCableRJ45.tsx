@@ -1,14 +1,12 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
-import { buildRealisticRJ45Plug, setupStudioEnvironment } from '../lib/threeTextures';
+import { buildRealisticRJ45Plug, createBraidedCableTexture } from '../lib/threeTextures';
 
 /**
  * Continuous 3D blue RJ45 Ethernet cable anchored strictly between the Hero
- * Router's blue cable exit (top) and the Campus 3D Splitter entry (bottom).
- * Guarantees a single continuous plug (never duplicated): ScrollCableRJ45 renders
- * the plug above the Campus viewport, then hands off smoothly to Campus 3D as the
- * plug physically enters the top edge and locks into the central Splitter.
- * Internet/Wi-Fi illuminates ONLY when the plug reaches inside the Splitter port.
+ * Server's blue cable exit (top) and the Campus 3D Splitter entry (bottom).
+ * Optimized: renders on demand on scroll/resize (0% idle CPU/GPU when stationary)
+ * and avoids heavy PMREM environment generation.
  */
 export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?: string }) {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -28,13 +26,12 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
 
     let cw = container.clientWidth || window.innerWidth;
     let ch = container.clientHeight || window.innerHeight;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
     renderer.setSize(cw, ch);
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    const disposeEnv = setupStudioEnvironment(renderer, scene);
 
     const fov = 34;
     const camZ = 14;
@@ -42,46 +39,43 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
     camera.position.set(0, 0, camZ);
     camera.lookAt(0, 0, 0);
 
-    const key = new THREE.DirectionalLight(0xf6fbff, 1.9);
+    // Lightweight directional + hemisphere lighting (no expensive PMREM cubemap)
+    const hemi = new THREE.HemisphereLight(0xf6fbff, 0x3b638c, 1.15);
+    const key = new THREE.DirectionalLight(0xffffff, 2.0);
     key.position.set(2.5, 4, 6);
-    const amb = new THREE.AmbientLight(0x9bc4ec, 0.9);
-    scene.add(key, amb);
+    const rim = new THREE.DirectionalLight(0x88ccff, 0.9);
+    rim.position.set(-3, -2, 3);
+    scene.add(hemi, key, rim);
 
     const assembly = new THREE.Group();
     scene.add(assembly);
 
-    // Plug LED starts OFF (only lights up inside the splitter when connected)
     const { plug, ledMat: plugLedMat } = buildRealisticRJ45Plug(0.76);
     plugLedMat.color.set(0x16293d);
     plugLedMat.emissive.set(0x000000);
     plugLedMat.emissiveIntensity = 0;
     assembly.add(plug);
 
+    const cableTex = createBraidedCableTexture('#05224d', '#114494', 36, 2);
     const cableMat = new THREE.MeshPhysicalMaterial({
-      color: 0x05224d,
-      roughness: 0.32,
-      metalness: 0.2,
+      map: cableTex,
+      color: 0x0a387c,
+      roughness: 0.36,
+      metalness: 0.18,
       clearcoat: 0.78,
     });
     const cableMesh = new THREE.Mesh(new THREE.BufferGeometry(), cableMat);
     assembly.add(cableMesh);
 
     let prevConnected = false;
+    let lastCssCx = '';
+    let lastCssTop = '';
+    let lastCssBottom = '';
+    let lastCssHalfW = '';
+    let scheduledRaf = 0;
 
-    const ro = new ResizeObserver(() => {
-      if (!container) return;
-      cw = container.clientWidth || window.innerWidth;
-      ch = container.clientHeight || window.innerHeight;
-      camera.aspect = cw / ch;
-      camera.updateProjectionMatrix();
-      renderer.setSize(cw, ch);
-    });
-    ro.observe(container);
-
-    let raf = 0;
-
-    const animate = () => {
-      raf = requestAnimationFrame(animate);
+    const updateScene = () => {
+      scheduledRaf = 0;
 
       const worldHalfH = camZ * Math.tan((fov * Math.PI) / 360);
       const worldHalfW = worldHalfH * (cw / ch);
@@ -96,11 +90,9 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
       const campusRect = campusEl?.getBoundingClientRect();
       const canvasRect = campusCanvas?.getBoundingClientRect();
 
-      // 1. Start anchor: bottom-center of Hero Router
       const startSX = heroRect ? heroRect.left + heroRect.width * 0.5 : cw * 0.5;
       const startSY = heroRect ? heroRect.bottom - 2 : -40;
 
-      // 2. Smooth horizontal track from Router exit -> center axis -> Campus splitter axis
       const destSX = canvasRect
         ? canvasRect.left + canvasRect.width * 0.5
         : campusRect
@@ -115,15 +107,10 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
       const easedLeave = leaveRouterT * leaveRouterT * (3 - 2 * leaveRouterT);
       const plugSX = startSX + (targetCenterSX - startSX) * easedLeave;
 
-      // 3. Exact physical vertical tracking relative to the real Campus 3D stage
-      // Desired plug Y cruises smoothly down the viewport as the user scrolls past the router.
       const cruisingSY = Math.min(ch * 0.76, startSY + 52 + scrollPastRouter * 1.18);
       const minBelowRouterSY = startSY + 24;
       const desiredPlugSY = Math.max(minBelowRouterSY, cruisingSY);
 
-      // Compute exact inside-campus handoff progress based on real viewport geometry:
-      // - handoffTopSY: top edge of the Campus 3D canvas
-      // - splitterPortSY: exact screen Y of the Splitter's upper socket (~54% down the 3D canvas)
       const handoffTopSY = canvasRect ? canvasRect.top : campusRect ? campusRect.top : ch + 200;
       const splitterPortSY = canvasRect
         ? canvasRect.top + canvasRect.height * 0.54
@@ -136,7 +123,6 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
         ? Math.max(0, Math.min(1, (desiredPlugSY - (handoffTopSY + 6)) / Math.max(70, splitterPortSY - (handoffTopSY + 6))))
         : 0;
 
-      // Internet & Wi-Fi ONLY turn ON when the RJ45 physically reaches the Splitter socket (insideT >= 0.94)
       const isNowConnected = insideCampus && insideT >= 0.94 && handoffTopSY > -splitterPortSY;
       if (isNowConnected !== prevConnected) {
         prevConnected = isNowConnected;
@@ -148,7 +134,6 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
         })
       );
 
-      // Cap the external cable strictly at the top edge of Campus once handed off
       const plugSY = insideCampus ? handoffTopSY + 4 : desiredPlugSY;
       const plugWorldX = sxToX(plugSX);
       const plugWorldY = syToY(plugSY);
@@ -156,15 +141,13 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
       const cableHasSpan = plugSY - startSY > 8 && startSY < ch + 20 && (!campusRect || handoffTopSY > 0);
 
       assembly.visible = cableHasSpan;
-      // Single-plug guarantee: hide external plug the exact instant Campus 3D takes over inside the sky
       plug.visible = cableHasSpan && !insideCampus;
       plug.position.set(plugWorldX, plugWorldY, 0);
       plug.rotation.set(0, 0, 0);
 
-      // 4. Build continuous cable curve from router exit down to plug / Campus top border
+      const endCableSX = insideCampus ? destSX : plugSX;
       const startWorldX = sxToX(startSX);
       const startWorldY = syToY(startSY);
-      const endCableSX = insideCampus ? destSX : plugSX;
       const endCableX = sxToX(endCableSX);
       const endCableSY = insideCampus ? handoffTopSY + 2 : plugSY;
       const endCableY = Math.min(startWorldY - 0.05, syToY(endCableSY));
@@ -175,18 +158,18 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
       const midX = startWorldX + (endCableX - startWorldX) * 0.55;
       const midY = (dropY + verticalEntryY) * 0.5;
 
-      const curve = new THREE.CatmullRomCurve3([
-        new THREE.Vector3(startWorldX, startWorldY, 0),
-        new THREE.Vector3(startWorldX, dropY, 0),
-        new THREE.Vector3(midX, midY, 0),
-        new THREE.Vector3(endCableX, verticalEntryY, 0),
-        new THREE.Vector3(endCableX, endCableY, 0),
-      ]);
+      if (cableHasSpan) {
+        const curve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(startWorldX, startWorldY, 0),
+          new THREE.Vector3(startWorldX, dropY, 0),
+          new THREE.Vector3(midX, midY, 0),
+          new THREE.Vector3(endCableX, verticalEntryY, 0),
+          new THREE.Vector3(endCableX, endCableY, 0),
+        ]);
+        cableMesh.geometry.dispose();
+        cableMesh.geometry = new THREE.TubeGeometry(curve, 28, 0.112, 10, false);
+      }
 
-      cableMesh.geometry.dispose();
-      cableMesh.geometry = new THREE.TubeGeometry(curve, 44, 0.112, 14, false);
-
-      // 5. Publish exact visible vertical cable band (--rj45-top .. --rj45-bottom)
       const halfPx = Math.max(7, (0.105 / worldHalfH) * (ch * 0.5));
       const isCenteredVertical = Math.abs(startSX - endCableSX) < 24 || startSY < 0;
       const bandTopRawSY = isCenteredVertical ? startSY : yToSy(verticalEntryY);
@@ -195,19 +178,57 @@ export default function ScrollCableRJ45({ targetId = 'campus-3d' }: { targetId?:
       const rawBottomSY = insideCampus ? handoffTopSY : plugAttachSY;
       const bandBottomSY = cableHasSpan ? Math.max(bandTopSY, Math.min(ch, rawBottomSY)) : bandTopSY;
 
-      document.documentElement.style.setProperty('--rj45-cx', `${endCableSX.toFixed(1)}px`);
-      document.documentElement.style.setProperty('--rj45-top', `${bandTopSY.toFixed(1)}px`);
-      document.documentElement.style.setProperty('--rj45-bottom', `${bandBottomSY.toFixed(1)}px`);
-      document.documentElement.style.setProperty('--rj45-half-w', `${halfPx.toFixed(1)}px`);
+      const nextCx = `${endCableSX.toFixed(0)}px`;
+      const nextTop = `${bandTopSY.toFixed(0)}px`;
+      const nextBottom = `${bandBottomSY.toFixed(0)}px`;
+      const nextHalfW = `${halfPx.toFixed(0)}px`;
+
+      const rootStyle = document.documentElement.style;
+      if (nextCx !== lastCssCx) {
+        lastCssCx = nextCx;
+        rootStyle.setProperty('--rj45-cx', nextCx);
+      }
+      if (nextTop !== lastCssTop) {
+        lastCssTop = nextTop;
+        rootStyle.setProperty('--rj45-top', nextTop);
+      }
+      if (nextBottom !== lastCssBottom) {
+        lastCssBottom = nextBottom;
+        rootStyle.setProperty('--rj45-bottom', nextBottom);
+      }
+      if (nextHalfW !== lastCssHalfW) {
+        lastCssHalfW = nextHalfW;
+        rootStyle.setProperty('--rj45-half-w', nextHalfW);
+      }
 
       renderer.render(scene, camera);
     };
-    animate();
+
+    const scheduleRender = () => {
+      if (!scheduledRaf) {
+        scheduledRaf = requestAnimationFrame(updateScene);
+      }
+    };
+
+    scheduleRender();
+    window.addEventListener('scroll', scheduleRender, { passive: true });
+
+    const ro = new ResizeObserver(() => {
+      if (!container) return;
+      cw = container.clientWidth || window.innerWidth;
+      ch = container.clientHeight || window.innerHeight;
+      camera.aspect = cw / ch;
+      camera.updateProjectionMatrix();
+      renderer.setSize(cw, ch);
+      scheduleRender();
+    });
+    ro.observe(container);
 
     return () => {
-      cancelAnimationFrame(raf);
+      if (scheduledRaf) cancelAnimationFrame(scheduledRaf);
       ro.disconnect();
-      disposeEnv();
+      window.removeEventListener('scroll', scheduleRender);
+      cableTex.dispose();
       scene.traverse((obj: any) => {
         obj.geometry?.dispose?.();
         if (Array.isArray(obj.material)) obj.material.forEach((m: any) => m.dispose?.());
