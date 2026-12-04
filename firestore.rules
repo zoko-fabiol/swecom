@@ -1,0 +1,387 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: appSettings
+//   Document: bootstrap (immutable one-time lock document)
+//     - superAdminUid: string (required, immutable, == request.auth.uid on create)
+//     - email: string (required, <= 254 chars)
+//     - claimedAt: timestamp (required, immutable, == request.time on create)
+//   Document: analytics
+//     - Read and written by super_admin | admin
+//   Document: {id} (id != 'bootstrap', e.g., 'cloudinary')
+//     - Managed by super_admin (and readable by media managers when id == 'cloudinary')
+//
+// Collection: adminUsers
+//   Document ID: {uid} (Firebase Auth UID)
+//   Fields (on client-side one-time bootstrap create):
+//     - uid: string (required, immutable, == uid == request.auth.uid)
+//     - email: string (required, <= 254 chars)
+//     - displayName: string (required, <= 120 chars)
+//     - role: string (required, == 'super_admin' on bootstrap create; Admin SDK may set 'super_admin' | 'admin' | 'editor' | 'sales')
+//     - createdAt: timestamp (required, == request.time on create)
+//     - updatedAt: timestamp (required, == request.time on create)
+//
+// Collection: leads
+//   Document ID: auto-generated
+//   Fields (on public create):
+//     - name: string (required, 2..100 chars)
+//     - phone: string (required, 6..25 chars)
+//     - city: string (required, <= 100 chars)
+//     - district: string (required, <= 100 chars)
+//     - address: string (optional, <= 200 chars)
+//     - offer: string (optional, <= 120 chars)
+//     - message: string (optional, <= 2000 chars)
+//     - type: string (optional, 'eligibility' | 'swebiz', <= 50 chars)
+//     - inBuilding: boolean (required when type == 'eligibility' or type omitted; optional otherwise)
+//     - gpsSource: string (required when type == 'eligibility' or type omitted; 'browser_gps' | 'google_maps_link', <= 30 chars)
+//     - gpsLocation: string (required when type == 'eligibility' or type omitted, 5..500 chars; optional otherwise, <= 500 chars)
+//     - gpsAccuracy: number (optional, >= 0)
+//     - source: string (required, == 'website')
+//     - status: string (required, == 'new')
+//     - createdAt: timestamp (required, == request.time)
+//
+// Other Collections (existing platform collections):
+//   - siteContent/{doc}: public read, editable by super_admin | admin | editor
+//   - internetPlans/{id}: public read, writable by super_admin | admin
+//   - tvPlans/{id}: public read, writable by super_admin | admin
+//   - articles/{id}: published public read, full access by super_admin | admin | editor
+//   - testimonials/{id}: published public read, full access by super_admin | admin | editor
+//   - mediaAssets/{id}: full access by super_admin | admin | editor
+//   - adminAuditLogs/{id}: read by super_admin | admin; append-only create by authenticated staff
+//     - actorUid: string (required, == request.auth.uid)
+//     - actorEmail: string (required, <= 254 chars)
+//     - action: string (required, 1..50 chars)
+//     - entity: string (required, 1..50 chars)
+//     - entityId: string (required, 1..160 chars)
+//     - details: map (optional, <= 50 keys)
+//     - createdAt: timestamp (required, == request.time)
+//   - siteStatsDaily/{day}: read by super_admin | admin; validated increment-by-0-or-1 writes (day == YYYY-MM-DD)
+//     - pageViews: int (optional, 0..1 on create, +0..+1 monotonic on update)
+//     - uniqueDevices: int (optional, 0..1 on create, +0..+1 monotonic on update)
+//     - whatsappClicks: int (optional, 0..1 on create, +0..+1 monotonic on update)
+//     - leads: int (optional, 0..1 on create, +0..+1 monotonic on update)
+//     - pageBreakdown: map (legacy read-only field; forbidden on create, immutable if present on update)
+//     - updatedAt: timestamp (required, == request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function claimRole() {
+      return signedIn()
+        && 'role' in request.auth.token
+        && request.auth.token.role is string
+        && request.auth.token.role.size() > 0
+        ? request.auth.token.role
+        : '';
+    }
+
+    function extractRole(data) {
+      return data.get('role', '') is string ? data.get('role', '') : '';
+    }
+
+    function firestoreRole() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid))
+        ? extractRole(get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data)
+        : '';
+    }
+
+    function role() {
+      let tokenRole = claimRole();
+      return tokenRole != '' ? tokenRole : firestoreRole();
+    }
+
+    function hasAnyRole(roles) {
+      return signedIn() && role() in roles;
+    }
+
+    function superAdmin() {
+      return hasAnyRole(['super_admin']);
+    }
+
+    function canEditSite() {
+      return hasAnyRole(['super_admin', 'admin', 'editor']);
+    }
+
+    function canManageOffers() {
+      return hasAnyRole(['super_admin', 'admin']);
+    }
+
+    function canManageLeads() {
+      return hasAnyRole(['super_admin', 'admin', 'sales']);
+    }
+
+    function canManageMedia() {
+      return hasAnyRole(['super_admin', 'admin', 'editor']);
+    }
+
+    function canManageUsers() {
+      return superAdmin();
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data)
+        || (request.resource.data[field] is string
+          && request.resource.data[field].size() >= minLen
+          && request.resource.data[field].size() <= maxLen);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidBootstrapDoc(data) {
+      return data.keys().hasAll(['superAdminUid', 'email', 'claimedAt'])
+        && data.keys().hasOnly(['superAdminUid', 'email', 'claimedAt'])
+        && data.superAdminUid is string
+        && data.superAdminUid == request.auth.uid
+        && data.email is string
+        && data.email.size() <= 254
+        && data.claimedAt is timestamp
+        && data.claimedAt == request.time;
+    }
+
+    function isValidBootstrapAdminUser(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == uid
+        && data.role is string
+        && data.role == 'super_admin'
+        && data.email is string
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.createdAt == request.time
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidLeadGpsFields(data) {
+      return (!('inBuilding' in data) || data.inBuilding is bool)
+        && (!('gpsSource' in data) || (
+          data.gpsSource is string
+          && data.gpsSource.size() <= 30
+          && data.gpsSource in ['browser_gps', 'google_maps_link']
+        ))
+        && (!('gpsLocation' in data) || (
+          data.gpsLocation is string
+          && data.gpsLocation.size() <= 500
+        ))
+        && (!('gpsAccuracy' in data) || (
+          data.gpsAccuracy is number
+          && data.gpsAccuracy >= 0
+        ));
+    }
+
+    function validLead() {
+      let data = request.resource.data;
+      let isEligibility = !('type' in data) || data.type == 'eligibility';
+      return data.keys().hasAll(['name', 'phone', 'city', 'district', 'status', 'source', 'createdAt'])
+        && data.keys().hasOnly([
+          'name', 'phone', 'city', 'district', 'address', 'offer', 'message',
+          'type', 'source', 'status', 'createdAt',
+          'inBuilding', 'gpsSource', 'gpsLocation', 'gpsAccuracy'
+        ])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 25
+        && data.city is string && data.city.size() <= 100
+        && data.district is string && data.district.size() <= 100
+        && isValidOptionalString('address', 0, 200)
+        && isValidOptionalString('offer', 0, 120)
+        && isValidOptionalString('message', 0, 2000)
+        && isValidOptionalString('type', 0, 50)
+        && (!('type' in data) || data.type in ['eligibility', 'swebiz'])
+        && isValidLeadGpsFields(data)
+        && (!isEligibility || (
+          'inBuilding' in data
+          && data.inBuilding is bool
+          && 'gpsSource' in data
+          && data.gpsSource in ['browser_gps', 'google_maps_link']
+          && 'gpsLocation' in data
+          && data.gpsLocation is string
+          && data.gpsLocation.size() >= 5
+          && data.gpsLocation.size() <= 500
+        ))
+        && data.status == 'new'
+        && data.source == 'website'
+        && data.createdAt == request.time;
+    }
+
+    function isValidAdminAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actorEmail', 'action', 'entity', 'entityId', 'createdAt'])
+        && data.keys().hasOnly(['actorUid', 'actorEmail', 'action', 'entity', 'entityId', 'details', 'createdAt'])
+        && data.actorUid is string
+        && data.actorUid == request.auth.uid
+        && data.actorEmail is string
+        && data.actorEmail.size() <= 254
+        && data.action is string
+        && data.action.size() >= 1
+        && data.action.size() <= 50
+        && data.entity is string
+        && data.entity.size() >= 1
+        && data.entity.size() <= 50
+        && data.entityId is string
+        && data.entityId.size() >= 1
+        && data.entityId.size() <= 160
+        && (!('details' in data) || (data.details is map && data.details.size() <= 50))
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    function isValidSiteStatsDailyBase(day) {
+      let data = request.resource.data;
+      return day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.keys().hasOnly(['pageViews', 'uniqueDevices', 'whatsappClicks', 'leads', 'updatedAt', 'pageBreakdown'])
+        && 'updatedAt' in data
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function validStatInit(field) {
+      return !(field in request.resource.data)
+        || (request.resource.data[field] is int
+          && (request.resource.data[field] == 0 || request.resource.data[field] == 1));
+    }
+
+    function validStatDelta(field) {
+      let prev = resource.data.get(field, 0);
+      return (!(field in request.resource.data) && !(field in resource.data))
+        || (field in request.resource.data
+          && request.resource.data[field] is int
+          && prev is int
+          && request.resource.data[field] >= prev
+          && request.resource.data[field] <= prev + 1);
+    }
+
+    function isValidSiteStatsDailyCreate(day) {
+      return isValidSiteStatsDailyBase(day)
+        && !('pageBreakdown' in request.resource.data)
+        && validStatInit('pageViews')
+        && validStatInit('uniqueDevices')
+        && validStatInit('whatsappClicks')
+        && validStatInit('leads');
+    }
+
+    function isValidSiteStatsDailyUpdate(day) {
+      return isValidSiteStatsDailyBase(day)
+        && ((!('pageBreakdown' in request.resource.data) && !('pageBreakdown' in resource.data))
+          || ('pageBreakdown' in resource.data
+            && 'pageBreakdown' in request.resource.data
+            && request.resource.data.pageBreakdown == resource.data.pageBreakdown))
+        && validStatDelta('pageViews')
+        && validStatDelta('uniqueDevices')
+        && validStatDelta('whatsappClicks')
+        && validStatDelta('leads');
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /siteContent/{doc} {
+      allow read: if true;
+      allow write: if canEditSite();
+    }
+
+    match /internetPlans/{id} {
+      allow read: if true;
+      allow write: if canManageOffers();
+    }
+
+    match /tvPlans/{id} {
+      allow read: if true;
+      allow write: if canManageOffers();
+    }
+
+    match /articles/{id} {
+      allow read: if resource.data.published == true || canEditSite();
+      allow create, update, delete: if canEditSite();
+    }
+
+    match /testimonials/{id} {
+      allow read: if resource.data.published == true || canEditSite();
+      allow create, update, delete: if canEditSite();
+    }
+
+    match /mediaAssets/{id} {
+      allow read: if canManageMedia();
+      allow create, update, delete: if canManageMedia();
+    }
+
+    // Immutable one-time lock document for first-user super_admin bootstrap
+    match /appSettings/bootstrap {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && !exists(/databases/$(database)/documents/appSettings/bootstrap)
+        && existsAfter(/databases/$(database)/documents/adminUsers/$(request.auth.uid))
+        && isValidBootstrapDoc(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Other appSettings documents (explicitly excludes 'bootstrap' to preserve immutability)
+    match /appSettings/{id} {
+      allow read: if id != 'bootstrap'
+        && (id == 'analytics'
+          ? hasAnyRole(['super_admin', 'admin'])
+          : (id == 'cloudinary' ? canManageMedia() : superAdmin()));
+      allow write: if id != 'bootstrap'
+        && (id == 'analytics'
+          ? hasAnyRole(['super_admin', 'admin'])
+          : superAdmin());
+    }
+
+    // Admin user role registry (one-time atomic bootstrap create only; no client updates/deletes)
+    match /adminUsers/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || canManageUsers());
+      allow list: if canManageUsers();
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && !exists(/databases/$(database)/documents/appSettings/bootstrap)
+        && existsAfter(/databases/$(database)/documents/appSettings/bootstrap)
+        && getAfter(/databases/$(database)/documents/appSettings/bootstrap).data.superAdminUid == request.auth.uid
+        && isValidBootstrapAdminUser(request.resource.data, uid);
+      allow update, delete: if false;
+    }
+
+    match /adminAuditLogs/{id} {
+      allow read: if hasAnyRole(['super_admin', 'admin']);
+      allow create: if hasAnyRole(['super_admin', 'admin', 'editor', 'sales'])
+        && isValidAdminAuditLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    match /leads/{id} {
+      allow create: if validLead();
+      allow read, update, delete: if canManageLeads();
+    }
+
+    match /siteStatsDaily/{day} {
+      allow read: if hasAnyRole(['super_admin', 'admin']);
+      allow create: if isValidSiteStatsDailyCreate(day);
+      allow update: if isValidSiteStatsDailyUpdate(day);
+      allow delete: if false;
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

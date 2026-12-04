@@ -1,0 +1,1 @@
+{"name":"swecom-functions","private":true,"main":"index.js","engines":{"node":"20"},"scripts":{"build":"echo Functions are JavaScript"},"dependencies":{"firebase-admin":"^13.0.2","firebase-functions":"^6.3.0"}}

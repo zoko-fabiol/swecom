@@ -1,0 +1,2 @@
+import {Navigate} from 'react-router-dom';import {useAuth} from './AuthProvider';import type {Permission} from '../lib/permissions';
+export default function Protected({children,permission='dashboard.view'}:{children:React.ReactNode;permission?:Permission}){const {user,loading,can}=useAuth();if(loading)return <div className="center-screen">Vérification de la session…</div>;if(!user)return <Navigate to="/admin/login" replace/>;if(!can(permission))return <div className="center-screen">Accès refusé : votre rôle ne permet pas cette action.</div>;return <>{children}</>;}
